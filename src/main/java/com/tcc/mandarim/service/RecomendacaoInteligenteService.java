@@ -1,5 +1,7 @@
 package com.tcc.mandarim.service;
 
+import com.tcc.mandarim.analytics.FormulasAprendizagem;
+import com.tcc.mandarim.analytics.RevisaoEspacada;
 import com.tcc.mandarim.entity.*;
 import com.tcc.mandarim.repository.*;
 import lombok.RequiredArgsConstructor;
@@ -49,8 +51,13 @@ public class RecomendacaoInteligenteService {
                 .filter(r -> r.getProximaRevisao() != null && !r.getProximaRevisao().isAfter(hoje))
                 .count();
 
-        long conteudosCriticos = revisoes.stream()
-                .filter(r -> r.getLapsos() >= 2).count();
+        long conteudosCriticos = revisoes.stream().filter(RevisaoEspacada::isCritico).count();
+
+        OptionalDouble mediaUsuario = respostas.stream()
+                .filter(r -> r.getTempoRespostaSegundos() != null)
+                .mapToInt(Resposta::getTempoRespostaSegundos)
+                .average();
+        Double tempoMedioUsuario = mediaUsuario.isPresent() ? mediaUsuario.getAsDouble() : null;
 
         // Tema mais crítico (com mais erros)
         Map<String, Long> errosPorTema = new LinkedHashMap<>();
@@ -136,8 +143,9 @@ public class RecomendacaoInteligenteService {
                     rec.put("pinyin", c.getPinyin());
                     rec.put("traducao", c.getTraducao());
                     rec.put("tipo", "REVISAO");
-                    rec.put("prioridade", rev.getLapsos() >= 2 ? "ALTA" : "MEDIA");
-                    rec.put("score", Math.min(100, 40 + rev.getLapsos() * 15 + (int) diasSemRevisao));
+                    int score = scoreUnificado(rev, c.getId(), respostas, tempoMedioUsuario, hoje);
+                    rec.put("prioridade", FormulasAprendizagem.classificar(score).name());
+                    rec.put("score", score);
                     rec.put("motivo", gerarMotivoRecomendacao(rev, diasSemRevisao));
                     rec.put("impacto", "Melhora retenção em ~" + (rev.getLapsos() + 1) * 3 + "%");
                     rec.put("taxaAcerto", calcularTaxaConteudo(c.getId(), respostas));
@@ -163,8 +171,9 @@ public class RecomendacaoInteligenteService {
                         rec.put("pinyin", c.getPinyin());
                         rec.put("traducao", c.getTraducao());
                         rec.put("tipo", "EXERCICIO");
-                        rec.put("prioridade", taxa < 50 ? "ALTA" : "MEDIA");
-                        rec.put("score", (int)(100 - taxa));
+                        int score = scoreUnificado(rev, c.getId(), respostas, tempoMedioUsuario, hoje);
+                        rec.put("prioridade", FormulasAprendizagem.classificar(score).name());
+                        rec.put("score", score);
                         rec.put("motivo", String.format("Taxa de acerto de %.0f%% — pratique mais exercícios.", taxa));
                         rec.put("impacto", "Aumentar domínio em ~10%");
                         rec.put("taxaAcerto", taxa);
@@ -183,7 +192,8 @@ public class RecomendacaoInteligenteService {
             rec.put("traducao", c.getTraducao());
             rec.put("tipo", "CONTEUDO_NOVO");
             rec.put("prioridade", "BAIXA");
-            rec.put("score", 30);
+            // Abaixo de qualquer revisão devida (prioridade ≥ LIMIAR_MEDIA, isto é, R ≤ 0,95)
+            rec.put("score", FormulasAprendizagem.LIMIAR_MEDIA - 1);
             rec.put("motivo", "Conteúdo novo — expandir vocabulário HSK " + c.getNivelHsk());
             rec.put("impacto", "Expandir vocabulário");
             rec.put("nivelHsk", c.getNivelHsk());
@@ -193,8 +203,9 @@ public class RecomendacaoInteligenteService {
         // 4. Sugestão de IA (tipo IA)
         Map<String, Object> recIA = new LinkedHashMap<>();
         recIA.put("tipo", "IA");
-        recIA.put("prioridade", "MEDIA");
-        recIA.put("score", 50);
+        // Sugestão de apoio: abaixo de conteúdos novos e de qualquer revisão devida (≥ LIMIAR_MEDIA)
+        recIA.put("prioridade", "BAIXA");
+        recIA.put("score", FormulasAprendizagem.LIMIAR_MEDIA - 2);
         recIA.put("motivo", "Gerar conteúdo personalizado com IA para reforçar tema: " + temaMaisCritico);
         recIA.put("impacto", "Conteúdo personalizado para suas dificuldades");
         recIA.put("hanzi", "🤖");
@@ -244,6 +255,24 @@ public class RecomendacaoInteligenteService {
     }
 
     // === Helpers ===
+
+    /** Mesmo score de prioridade da tela de revisões (FormulasAprendizagem.scorePrioridade). */
+    private int scoreUnificado(Revisao rev, Long conteudoId, List<Resposta> respostas,
+                               Double tempoMedioUsuario, LocalDate hoje) {
+        List<Long> exercicioIds = exercicioRepository.findByConteudoId(conteudoId)
+                .stream().map(Exercicio::getId).collect(Collectors.toList());
+        List<Resposta> doConteudo = respostas.stream()
+                .filter(r -> exercicioIds.contains(r.getExercicioId()))
+                .collect(Collectors.toList());
+        long acertos = doConteudo.stream().filter(r -> Boolean.TRUE.equals(r.getCorreta())).count();
+        Double taxa = doConteudo.isEmpty() ? null : FormulasAprendizagem.taxaAcerto(acertos, doConteudo.size());
+        OptionalDouble mc = doConteudo.stream()
+                .filter(r -> r.getTempoRespostaSegundos() != null)
+                .mapToInt(Resposta::getTempoRespostaSegundos)
+                .average();
+        Double tempoConteudo = mc.isPresent() ? mc.getAsDouble() : null;
+        return RevisaoEspacada.score(rev, hoje, taxa, tempoConteudo, tempoMedioUsuario);
+    }
 
     private String gerarMotivoRecomendacao(Revisao rev, long diasSemRevisao) {
         List<String> motivos = new ArrayList<>();

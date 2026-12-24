@@ -1,14 +1,18 @@
 package com.tcc.mandarim.service;
 
+import com.tcc.mandarim.analytics.FormulasAprendizagem;
+import com.tcc.mandarim.analytics.RevisaoEspacada;
 import com.tcc.mandarim.dto.request.RespostaRequest;
 import com.tcc.mandarim.dto.response.DesempenhoResponse;
 import com.tcc.mandarim.dto.response.RespostaResponse;
 import com.tcc.mandarim.entity.Exercicio;
 import com.tcc.mandarim.entity.Resposta;
 import com.tcc.mandarim.entity.Revisao;
+import com.tcc.mandarim.exception.BusinessException;
 import com.tcc.mandarim.exception.ResourceNotFoundException;
 import com.tcc.mandarim.mapper.RespostaMapper;
 import com.tcc.mandarim.repository.ExercicioRepository;
+import com.tcc.mandarim.repository.ExperimentoItemRepository;
 import com.tcc.mandarim.repository.RespostaRepository;
 import com.tcc.mandarim.repository.RevisaoRepository;
 import com.tcc.mandarim.repository.UsuarioRepository;
@@ -35,6 +39,7 @@ public class RespostaService {
     private final UsuarioRepository usuarioRepository;
     private final ExercicioRepository exercicioRepository;
     private final RevisaoRepository revisaoRepository;
+    private final ExperimentoItemRepository experimentoItemRepository;
     private final RespostaMapper mapper;
 
     @Transactional
@@ -47,6 +52,12 @@ public class RespostaService {
         // Valida existência do exercício
         Exercicio exercicio = exercicioRepository.findById(request.getExercicioId())
                 .orElseThrow(() -> new ResourceNotFoundException("Exercício", request.getExercicioId()));
+
+        // Palavras de experimento em andamento só podem ser praticadas no módulo do experimento
+        if (exercicio.getConteudo() != null
+                && experimentoItemRepository.findConteudoIdsReservados().contains(exercicio.getConteudo().getId())) {
+            throw new BusinessException("Este conteúdo está reservado ao experimento em andamento.");
+        }
 
         // Validação server-side da resposta usando RespostaValidator
         boolean corretaValidada = RespostaValidator.isRespostaCorreta(
@@ -65,75 +76,50 @@ public class RespostaService {
         Resposta entity = mapper.toEntity(request);
         entity = repository.save(entity);
 
-        // Cria revisão automática se ainda não existe para este conteúdo/usuário
-        criarRevisaoSeNecessario(request.getUsuarioId(), request.getExercicioId(), corretaValidada);
+        // Cria ou atualiza a revisão espaçada do par usuário/conteúdo
+        criarOuAtualizarRevisao(request.getUsuarioId(), exercicio, corretaValidada,
+                request.getTempoRespostaSegundos());
 
         return mapper.toResponse(entity);
     }
 
     /**
-     * Cria uma entrada na tabela revisoes se o usuário ainda não tem revisão
-     * para o conteúdo associado a este exercício. Se já existe, atualiza com base na resposta.
+     * Cria a revisão do par usuário/conteúdo na primeira resposta ou aplica a
+     * regra única de revisão espaçada (FSRS-4.5, via {@link RevisaoEspacada}) nas seguintes.
+     * Na criação também grava o snapshot T0 (score, faixa e risco iniciais).
      */
-    private void criarRevisaoSeNecessario(UUID usuarioId, Long exercicioId, Boolean correta) {
-        try {
-            Exercicio exercicio = exercicioRepository.findById(exercicioId).orElse(null);
-            if (exercicio == null || exercicio.getConteudo() == null) return;
+    private void criarOuAtualizarRevisao(UUID usuarioId, Exercicio exercicio, boolean correta, Integer tempoSeg) {
+        if (exercicio == null || exercicio.getConteudo() == null) return;
+        Long conteudoId = exercicio.getConteudo().getId();
+        LocalDateTime agora = LocalDateTime.now();
 
-            Long conteudoId = exercicio.getConteudo().getId();
-
-            // Verifica se já existe revisão para este par usuário/conteúdo
-            var existente = revisaoRepository.findByUsuarioIdAndConteudoId(usuarioId, conteudoId);
-
-            if (existente.isEmpty()) {
-                // Cria nova revisão com intervalo inicial baseado na resposta
-                int intervaloDias = Boolean.TRUE.equals(correta) ? 1 : 1;
-                LocalDate proximaRevisao = Boolean.TRUE.equals(correta)
-                        ? LocalDate.now().plusDays(1)
-                        : LocalDate.now(); // Se errou, revisão imediata
-
-                Revisao revisao = Revisao.builder()
-                        .usuarioId(usuarioId)
-                        .conteudoId(conteudoId)
-                        .ultimaRevisao(LocalDateTime.now())
-                        .proximaRevisao(proximaRevisao)
-                        .intervaloDias(intervaloDias)
-                        .facilidade(new BigDecimal("2.50"))
-                        .repeticoes(Boolean.TRUE.equals(correta) ? 1 : 0)
-                        .lapsos(Boolean.TRUE.equals(correta) ? 0 : 1)
-                        .atualizadoEm(LocalDateTime.now())
-                        .build();
-
-                revisaoRepository.save(revisao);
-                log.debug("[Revisão Auto] Criada revisão para usuário={}, conteudo={}", usuarioId, conteudoId);
-            } else {
-                // Atualiza a revisão existente com base na nova resposta
-                Revisao revisao = existente.get();
-                revisao.setUltimaRevisao(LocalDateTime.now());
-                revisao.setAtualizadoEm(LocalDateTime.now());
-
-                if (Boolean.TRUE.equals(correta)) {
-                    revisao.setRepeticoes(revisao.getRepeticoes() + 1);
-                    int novoIntervalo = Math.max(1, (int) Math.round(
-                            revisao.getIntervaloDias() * revisao.getFacilidade().doubleValue()));
-                    revisao.setIntervaloDias(novoIntervalo);
-                    revisao.setProximaRevisao(LocalDate.now().plusDays(novoIntervalo));
-                } else {
-                    revisao.setLapsos(revisao.getLapsos() + 1);
-                    revisao.setIntervaloDias(1);
-                    revisao.setProximaRevisao(LocalDate.now().plusDays(1));
-                    BigDecimal novaFacilidade = revisao.getFacilidade().subtract(new BigDecimal("0.20"));
-                    if (novaFacilidade.compareTo(new BigDecimal("1.30")) < 0) {
-                        novaFacilidade = new BigDecimal("1.30");
-                    }
-                    revisao.setFacilidade(novaFacilidade);
-                }
-
-                revisaoRepository.save(revisao);
-            }
-        } catch (Exception e) {
-            log.warn("[Revisão Auto] Erro ao criar/atualizar revisão: {}", e.getMessage());
+        var existente = revisaoRepository.findByUsuarioIdAndConteudoId(usuarioId, conteudoId);
+        if (existente.isPresent()) {
+            Revisao revisao = existente.get();
+            RevisaoEspacada.aplicarResposta(revisao, correta, tempoSeg, agora);
+            revisaoRepository.save(revisao);
+            return;
         }
+
+        Revisao revisao = Revisao.builder()
+                .usuarioId(usuarioId)
+                .conteudoId(conteudoId)
+                .build();
+        RevisaoEspacada.iniciar(revisao, correta, agora);
+
+        // ─── Snapshot T0: mesmas fórmulas, aplicadas ao estado após a 1ª resposta ───
+        LocalDate hoje = agora.toLocalDate();
+        double taxaInicial = correta ? 100.0 : 0.0;
+        int scoreInicial = RevisaoEspacada.score(revisao, hoje, taxaInicial, null, null);
+        revisao.setScoreInicial(scoreInicial);
+        revisao.setFaixaInicial(FormulasAprendizagem.classificar(scoreInicial).name());
+        revisao.setProbEsquecimentoInicial(BigDecimal.valueOf(RevisaoEspacada.risco(revisao, hoje))
+                .setScale(2, RoundingMode.HALF_UP));
+        revisao.setDataSnapshot(agora);
+
+        revisaoRepository.save(revisao);
+        log.debug("[Revisão] Criada revisão usuário={}, conteudo={} (scoreInicial={})",
+                usuarioId, conteudoId, scoreInicial);
     }
 
     @Transactional(readOnly = true)

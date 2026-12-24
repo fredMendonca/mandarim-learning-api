@@ -21,6 +21,9 @@ public class IndicadoresRevisaoResponse {
     private Double tempoMedioResposta;
     private Integer conteudosDominados;
     private Integer conteudosEmAprendizado;
+    /** Índice de aprendizagem ∈ [0, 100]: retenção estimada (FSRS) — ver FormulasAprendizagem.retencaoEstimada. */
+    private Double indiceAprendizagem;
+    private String indiceRotulo;
 
     // Dados para gráficos — formato compatível com Recharts
     private List<EvolucaoDesempenho> evolucaoDesempenho;

@@ -1,5 +1,7 @@
 package com.tcc.mandarim.service;
 
+import com.tcc.mandarim.analytics.FormulasAprendizagem;
+import com.tcc.mandarim.analytics.RevisaoEspacada;
 import com.tcc.mandarim.dto.request.RevisaoRequest;
 import com.tcc.mandarim.dto.response.RevisaoResponse;
 import com.tcc.mandarim.entity.Revisao;
@@ -37,8 +39,9 @@ public class RevisaoService {
     }
 
     /**
-     * Atualiza revisão espaçada usando algoritmo SM-2.
-     * Qualidade: 0-5 (0 = falha total, 5 = resposta perfeita)
+     * Atualiza a revisão a partir de uma autoavaliação de qualidade (0–5, escala do SM-2).
+     * Para manter uma regra única na plataforma (FSRS-4.5), a qualidade é convertida em
+     * acerto (q ≥ 3) ou erro (q &lt; 3), mapeados para as notas Good e Again.
      */
     @Transactional
     public RevisaoResponse atualizarRevisao(Long id, RevisaoRequest request) {
@@ -46,44 +49,10 @@ public class RevisaoService {
                 .orElseThrow(() -> new ResourceNotFoundException("Revisão", id));
 
         int qualidade = request.getQualidade();
+        boolean correta = qualidade >= 3;
+        Integer tempoEquivalente = qualidade >= 4 ? 0 : null;   // null ⇒ ramo "acerto lento"
 
-        // Algoritmo SM-2
-        BigDecimal facilidade = revisao.getFacilidade();
-        int repeticoes = revisao.getRepeticoes();
-        int intervaloDias = revisao.getIntervaloDias();
-        int lapsos = revisao.getLapsos();
-
-        if (qualidade < 3) {
-            // Resposta incorreta - reset
-            repeticoes = 0;
-            intervaloDias = 1;
-            lapsos++;
-        } else {
-            // Resposta correta
-            if (repeticoes == 0) {
-                intervaloDias = 1;
-            } else if (repeticoes == 1) {
-                intervaloDias = 6;
-            } else {
-                intervaloDias = (int) Math.round(intervaloDias * facilidade.doubleValue());
-            }
-            repeticoes++;
-        }
-
-        // Calcula nova facilidade: EF' = EF + (0.1 - (5 - q) * (0.08 + (5 - q) * 0.02))
-        double novaFacilidade = facilidade.doubleValue()
-                + (0.1 - (5 - qualidade) * (0.08 + (5 - qualidade) * 0.02));
-        if (novaFacilidade < 1.3) {
-            novaFacilidade = 1.3;
-        }
-
-        revisao.setFacilidade(BigDecimal.valueOf(novaFacilidade).setScale(2, RoundingMode.HALF_UP));
-        revisao.setRepeticoes(repeticoes);
-        revisao.setIntervaloDias(intervaloDias);
-        revisao.setLapsos(lapsos);
-        revisao.setUltimaRevisao(LocalDateTime.now());
-        revisao.setProximaRevisao(LocalDate.now().plusDays(intervaloDias));
-        revisao.setAtualizadoEm(LocalDateTime.now());
+        RevisaoEspacada.aplicarResposta(revisao, correta, tempoEquivalente, LocalDateTime.now());
 
         revisao = repository.save(revisao);
         return mapper.toResponse(revisao);

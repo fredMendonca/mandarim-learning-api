@@ -1,14 +1,18 @@
 package com.tcc.mandarim.service;
 
+import com.tcc.mandarim.analytics.FormulasAprendizagem;
+import com.tcc.mandarim.analytics.RevisaoEspacada;
 import com.tcc.mandarim.dto.request.RegistrarRespostaRevisaoRequest;
 import com.tcc.mandarim.dto.response.IndicadoresRevisaoResponse;
 import com.tcc.mandarim.dto.response.RevisaoInteligenteResponse;
 import com.tcc.mandarim.entity.Conteudo;
 import com.tcc.mandarim.entity.Resposta;
 import com.tcc.mandarim.entity.Revisao;
+import com.tcc.mandarim.exception.BusinessException;
 import com.tcc.mandarim.exception.ResourceNotFoundException;
 import com.tcc.mandarim.repository.ConteudoRepository;
 import com.tcc.mandarim.repository.ExercicioRepository;
+import com.tcc.mandarim.repository.ExperimentoItemRepository;
 import com.tcc.mandarim.repository.RespostaRepository;
 import com.tcc.mandarim.repository.RevisaoRepository;
 import com.tcc.mandarim.util.RespostaValidator;
@@ -35,20 +39,27 @@ public class RevisaoInteligenteService {
     private final RespostaRepository respostaRepository;
     private final ConteudoRepository conteudoRepository;
     private final ExercicioRepository exercicioRepository;
+    private final ExperimentoItemRepository experimentoItemRepository;
 
     // ─── Revisões Inteligentes (priorizadas) ─────────────────────────────────
 
     @Transactional(readOnly = true)
     public List<RevisaoInteligenteResponse> buscarRevisoesInteligentes(UUID usuarioId) {
-        List<Revisao> todasRevisoes = revisaoRepository.findByUsuarioId(usuarioId);
+        // Palavras de experimento em andamento ficam fora das revisões comuns
+        Set<Long> reservados = experimentoItemRepository.findConteudoIdsReservados();
+        List<Revisao> todasRevisoes = revisaoRepository.findByUsuarioId(usuarioId).stream()
+                .filter(r -> !reservados.contains(r.getConteudoId()))
+                .collect(Collectors.toList());
         List<Resposta> todasRespostas = respostaRepository.findByUsuarioId(usuarioId);
 
-        // Calcula tempo médio do usuário para comparação
-        double tempoMedioUsuario = todasRespostas.stream()
+        LocalDate hoje = LocalDate.now();
+
+        // Tempo médio do usuário (null quando não há tempos registrados)
+        OptionalDouble mediaUsuario = todasRespostas.stream()
                 .filter(r -> r.getTempoRespostaSegundos() != null)
                 .mapToInt(Resposta::getTempoRespostaSegundos)
-                .average()
-                .orElse(10.0);
+                .average();
+        Double tempoMedioUsuario = mediaUsuario.isPresent() ? mediaUsuario.getAsDouble() : null;
 
         List<RevisaoInteligenteResponse> resultado = new ArrayList<>();
 
@@ -67,40 +78,26 @@ public class RevisaoInteligenteService {
                     .filter(r -> exercicioIds.contains(r.getExercicioId()))
                     .collect(Collectors.toList());
 
-            // Taxa de acerto do conteúdo
+            // Taxa de acerto do conteúdo (null quando ainda não há respostas)
             long totalRespostas = respostasConteudo.size();
             long acertos = respostasConteudo.stream().filter(r -> Boolean.TRUE.equals(r.getCorreta())).count();
-            double taxaAcerto = totalRespostas > 0 ? (acertos * 100.0 / totalRespostas) : 50.0;
+            Double taxaAcerto = totalRespostas > 0 ? FormulasAprendizagem.taxaAcerto(acertos, totalRespostas) : null;
 
-            // Tempo médio de resposta para este conteúdo
-            double tempoMedioConteudo = respostasConteudo.stream()
+            // Tempo médio de resposta para este conteúdo (null quando não há tempos)
+            OptionalDouble mediaConteudo = respostasConteudo.stream()
                     .filter(r -> r.getTempoRespostaSegundos() != null)
                     .mapToInt(Resposta::getTempoRespostaSegundos)
-                    .average()
-                    .orElse(0.0);
+                    .average();
+            Double tempoMedioConteudo = mediaConteudo.isPresent() ? mediaConteudo.getAsDouble() : null;
 
-            // Dias desde última revisão
-            long diasDesdeUltimaRevisao = 0;
-            if (revisao.getUltimaRevisao() != null) {
-                diasDesdeUltimaRevisao = ChronoUnit.DAYS.between(
-                        revisao.getUltimaRevisao().toLocalDate(), LocalDate.now());
-            } else {
-                diasDesdeUltimaRevisao = 30; // nunca revisado = alta prioridade
-            }
+            Long diasDesdeUltimaRevisao = RevisaoEspacada.diasDesdeUltimaRevisao(revisao, hoje);
+            long diasAteProxima = RevisaoEspacada.diasAteProximaRevisao(revisao, hoje);
 
-            // Probabilidade de esquecimento
-            double probabilidadeEsquecimento = calcularProbabilidadeEsquecimento(
-                    diasDesdeUltimaRevisao, revisao.getIntervaloDias(), revisao.getLapsos());
+            double probabilidadeEsquecimento = RevisaoEspacada.risco(revisao, hoje);
+            int score = RevisaoEspacada.score(revisao, hoje, taxaAcerto, tempoMedioConteudo, tempoMedioUsuario);
+            String prioridade = FormulasAprendizagem.classificar(score).name();
 
-            // Score de prioridade
-            int score = calcularScorePrioridade(
-                    revisao, taxaAcerto, tempoMedioConteudo, tempoMedioUsuario, diasDesdeUltimaRevisao);
-
-            // Classificação
-            String prioridade = score >= 70 ? "ALTA" : score >= 40 ? "MEDIA" : "BAIXA";
-
-            // Motivo da recomendação
-            String motivo = gerarMotivo(revisao, taxaAcerto, tempoMedioConteudo,
+            String motivo = gerarMotivo(revisao, diasAteProxima, taxaAcerto, tempoMedioConteudo,
                     tempoMedioUsuario, diasDesdeUltimaRevisao);
 
             // Tema (do primeiro tema associado ao conteúdo)
@@ -123,9 +120,9 @@ public class RevisaoInteligenteService {
                             ? revisao.getProximaRevisao().toString() : null)
                     .repeticoes(revisao.getRepeticoes())
                     .lapsos(revisao.getLapsos())
-                    .taxaAcerto(Math.round(taxaAcerto * 100.0) / 100.0)
-                    .tempoMedioResposta(Math.round(tempoMedioConteudo * 10.0) / 10.0)
-                    .probabilidadeEsquecimento(Math.round(probabilidadeEsquecimento * 10.0) / 10.0)
+                    .taxaAcerto(taxaAcerto != null ? FormulasAprendizagem.arred2(taxaAcerto) : null)
+                    .tempoMedioResposta(tempoMedioConteudo != null ? FormulasAprendizagem.arred1(tempoMedioConteudo) : null)
+                    .probabilidadeEsquecimento(FormulasAprendizagem.arred1(probabilidadeEsquecimento))
                     .scorePrioridade(score)
                     .prioridade(prioridade)
                     .motivo(motivo)
@@ -145,10 +142,10 @@ public class RevisaoInteligenteService {
         List<Revisao> revisoes = revisaoRepository.findByUsuarioId(usuarioId);
         List<Resposta> respostas = respostaRepository.findByUsuarioId(usuarioId);
 
+        LocalDate hoje = LocalDate.now();
+
         // Revisões pendentes hoje
-        int pendentes = (int) revisoes.stream()
-                .filter(r -> r.getProximaRevisao() != null && !r.getProximaRevisao().isAfter(LocalDate.now()))
-                .count();
+        int pendentes = (int) revisoes.stream().filter(r -> RevisaoEspacada.isPendente(r, hoje)).count();
 
         // Taxa de acerto em revisões (respostas dos últimos 30 dias)
         LocalDateTime limite30Dias = LocalDateTime.now().minusDays(30);
@@ -159,15 +156,10 @@ public class RevisaoInteligenteService {
         long totalRecentes = respostasRecentes.size();
         long acertosRecentes = respostasRecentes.stream()
                 .filter(r -> Boolean.TRUE.equals(r.getCorreta())).count();
-        double taxaAcertoRevisoes = totalRecentes > 0 ? (acertosRecentes * 100.0 / totalRecentes) : 0.0;
+        double taxaAcertoRevisoes = FormulasAprendizagem.taxaAcerto(acertosRecentes, totalRecentes);
 
-        // Conteúdos críticos (lapsos >= 2 ou taxa acerto < 70%)
-        int criticos = 0;
-        for (Revisao rev : revisoes) {
-            if (rev.getLapsos() >= 2) {
-                criticos++;
-            }
-        }
+        // Conteúdos críticos: lapsos >= 2
+        int criticos = (int) revisoes.stream().filter(RevisaoEspacada::isCritico).count();
 
         // Tempo médio de resposta
         double tempoMedio = respostas.stream()
@@ -176,15 +168,15 @@ public class RevisaoInteligenteService {
                 .average()
                 .orElse(0.0);
 
-        // Taxa de retenção estimada (conteúdos com taxa >= 80% / total)
-        int dominados = (int) revisoes.stream()
-                .filter(r -> r.getRepeticoes() >= 3 && r.getLapsos() <= 1)
-                .count();
-
+        // Retenção operacional = dominados / conteúdos em revisão × 100
+        int dominados = (int) revisoes.stream().filter(RevisaoEspacada::isDominado).count();
         int emAprendizado = revisoes.size() - dominados;
+        double taxaRetencao = FormulasAprendizagem.taxaRetencaoOperacional(dominados, revisoes.size());
 
-        double taxaRetencao = revisoes.isEmpty() ? 0.0
-                : (dominados * 100.0 / revisoes.size());
+        // Índice de aprendizagem = retenção estimada (média da recuperabilidade FSRS, ∈ [0, 100])
+        double indice = FormulasAprendizagem.retencaoEstimada(revisoes.stream()
+                .map(r -> RevisaoEspacada.recuperabilidade(r, hoje))
+                .collect(Collectors.toList()));
 
         // Evolução da retenção nos últimos 14 dias
         List<IndicadoresRevisaoResponse.EvolucaoRetencao> evolucaoRetencaoList = new ArrayList<>();
@@ -265,6 +257,8 @@ public class RevisaoInteligenteService {
                 .tempoMedioResposta(Math.round(tempoMedio * 10.0) / 10.0)
                 .conteudosDominados(dominados)
                 .conteudosEmAprendizado(emAprendizado)
+                .indiceAprendizagem(FormulasAprendizagem.arred1(indice))
+                .indiceRotulo(FormulasAprendizagem.rotuloIndice(indice))
                 .evolucaoDesempenho(evolucaoDesempenho)
                 .evolucaoRetencao(evolucaoRetencaoList)
                 .errosPorTema(errosPorTemaList)
@@ -280,6 +274,9 @@ public class RevisaoInteligenteService {
     public RevisaoInteligenteResponse registrarResposta(RegistrarRespostaRevisaoRequest request) {
         Revisao revisao = revisaoRepository.findById(request.getRevisaoId())
                 .orElseThrow(() -> new ResourceNotFoundException("Revisão", request.getRevisaoId()));
+        if (experimentoItemRepository.findConteudoIdsReservados().contains(revisao.getConteudoId())) {
+            throw new BusinessException("Este conteúdo está reservado ao experimento em andamento.");
+        }
 
         Conteudo conteudo = conteudoRepository.findById(revisao.getConteudoId())
                 .orElseThrow(() -> new ResourceNotFoundException("Conteúdo", revisao.getConteudoId()));
@@ -306,14 +303,29 @@ public class RevisaoInteligenteService {
             respostaRepository.save(resposta);
         }
 
-        // Atualiza revisão espaçada
-        atualizarRevisaoEspacada(revisao, correta, request.getTempoRespostaSegundos());
+        // Atualiza a revisão espaçada com a regra única (FSRS-4.5, via RevisaoEspacada)
+        LocalDateTime agora = LocalDateTime.now();
+        RevisaoEspacada.aplicarResposta(revisao, correta, request.getTempoRespostaSegundos(), agora);
+        revisaoRepository.save(revisao);
 
-        // Retorna resposta atualizada
         log.info("[Revisão] Resposta registrada para revisao={}, conteudo='{}', correta={}",
                 revisao.getId(), conteudo.getHanzi(), correta);
 
-        // Recalcula score atualizado
+        // Recalcula score e risco com o estado atualizado (mesmas fórmulas da listagem)
+        LocalDate hoje = agora.toLocalDate();
+        List<Long> exercicioIds = exercicioRepository.findByConteudoId(conteudo.getId())
+                .stream().map(e -> e.getId()).collect(Collectors.toList());
+        List<Resposta> respostasUsuario = respostaRepository.findByUsuarioId(request.getUsuarioId());
+        List<Resposta> respostasConteudo = respostasUsuario.stream()
+                .filter(r -> exercicioIds.contains(r.getExercicioId()))
+                .collect(Collectors.toList());
+        long acertos = respostasConteudo.stream().filter(r -> Boolean.TRUE.equals(r.getCorreta())).count();
+        Double taxa = respostasConteudo.isEmpty() ? null
+                : FormulasAprendizagem.taxaAcerto(acertos, respostasConteudo.size());
+        Double tempoConteudo = media(respostasConteudo);
+        Double tempoUsuario = media(respostasUsuario);
+        int score = RevisaoEspacada.score(revisao, hoje, taxa, tempoConteudo, tempoUsuario);
+
         return RevisaoInteligenteResponse.builder()
                 .revisaoId(revisao.getId())
                 .conteudoId(conteudo.getId())
@@ -321,127 +333,59 @@ public class RevisaoInteligenteService {
                 .pinyin(conteudo.getPinyin())
                 .traducao(conteudo.getTraducao())
                 .nivelHsk(conteudo.getNivelHsk())
+                .ultimaRevisao(hoje.toString())
                 .proximaRevisao(revisao.getProximaRevisao().toString())
                 .repeticoes(revisao.getRepeticoes())
                 .lapsos(revisao.getLapsos())
-                .taxaAcerto(correta ? 100.0 : 0.0)
-                .scorePrioridade(correta ? 0 : 85)
-                .prioridade(correta ? "BAIXA" : "ALTA")
-                .motivo(correta ? "Resposta correta! Próxima revisão agendada." : "Resposta incorreta. Revisão agendada para amanhã.")
+                .taxaAcerto(taxa != null ? FormulasAprendizagem.arred2(taxa) : null)
+                .tempoMedioResposta(tempoConteudo != null ? FormulasAprendizagem.arred1(tempoConteudo) : null)
+                .probabilidadeEsquecimento(FormulasAprendizagem.arred1(RevisaoEspacada.risco(revisao, hoje)))
+                .scorePrioridade(score)
+                .prioridade(FormulasAprendizagem.classificar(score).name())
+                .motivo(correta
+                        ? "Resposta correta! Próxima revisão em " + revisao.getIntervaloDias() + " dia(s)."
+                        : "Resposta incorreta. Revisão agendada para amanhã.")
                 .build();
     }
 
-    // ─── Lógica de Revisão Espaçada Aprimorada ───────────────────────────────
-
-    private void atualizarRevisaoEspacada(Revisao revisao, boolean correta, Integer tempoResposta) {
-        double facilidade = revisao.getFacilidade().doubleValue();
-        int repeticoes = revisao.getRepeticoes();
-        int intervaloDias = revisao.getIntervaloDias();
-        int lapsos = revisao.getLapsos();
-
-        // Determina se foi resposta rápida (abaixo da média)
-        boolean respostaRapida = tempoResposta != null && tempoResposta < 8;
-
-        if (correta) {
-            repeticoes++;
-            if (respostaRapida) {
-                // Acertou rápido: aumentar intervalo bastante
-                facilidade += 0.1;
-                intervaloDias = Math.max(1, (int) Math.round(intervaloDias * facilidade));
-            } else {
-                // Acertou mas demorou: manter ou aumentar pouco
-                facilidade += 0.05;
-                intervaloDias = Math.max(1, (int) Math.round(intervaloDias * 1.2));
-            }
-        } else {
-            // Errou: reduzir intervalo e aumentar lapsos
-            lapsos++;
-            facilidade = Math.max(1.3, facilidade - 0.2);
-            intervaloDias = 1;
-        }
-
-        revisao.setFacilidade(BigDecimal.valueOf(facilidade).setScale(2, RoundingMode.HALF_UP));
-        revisao.setRepeticoes(repeticoes);
-        revisao.setIntervaloDias(intervaloDias);
-        revisao.setLapsos(lapsos);
-        revisao.setUltimaRevisao(LocalDateTime.now());
-        revisao.setProximaRevisao(LocalDate.now().plusDays(intervaloDias));
-        revisao.setAtualizadoEm(LocalDateTime.now());
-
-        revisaoRepository.save(revisao);
+    private static Double media(List<Resposta> respostas) {
+        OptionalDouble m = respostas.stream()
+                .filter(r -> r.getTempoRespostaSegundos() != null)
+                .mapToInt(Resposta::getTempoRespostaSegundos)
+                .average();
+        return m.isPresent() ? m.getAsDouble() : null;
     }
 
-    // ─── Cálculos de Prioridade ──────────────────────────────────────────────
+    // ─── Justificativas (espelham os critérios do score) ─────────────────────
 
-    private int calcularScorePrioridade(Revisao revisao, double taxaAcerto,
-                                         double tempoMedioConteudo, double tempoMedioUsuario,
-                                         long diasDesdeUltimaRevisao) {
-        int score = 0;
-
-        // +40 se proxima_revisao <= hoje (vencida)
-        if (revisao.getProximaRevisao() != null && !revisao.getProximaRevisao().isAfter(LocalDate.now())) {
-            score += 40;
-        }
-
-        // +25 se taxa de acerto < 70%
-        if (taxaAcerto < 70.0) {
-            score += 25;
-        }
-
-        // +20 se lapsos >= 2
-        if (revisao.getLapsos() >= 2) {
-            score += 20;
-        }
-
-        // +15 se tempo médio de resposta acima da média do usuário
-        if (tempoMedioConteudo > tempoMedioUsuario && tempoMedioConteudo > 0) {
-            score += 15;
-        }
-
-        // +10 se dias desde última revisão > intervalo
-        if (diasDesdeUltimaRevisao > revisao.getIntervaloDias()) {
-            score += 10;
-        }
-
-        return Math.min(100, score);
-    }
-
-    private double calcularProbabilidadeEsquecimento(long diasDesdeUltimaRevisao,
-                                                      int intervaloDias, int lapsos) {
-        if (intervaloDias <= 0) intervaloDias = 1;
-        double prob = (diasDesdeUltimaRevisao * 50.0 / intervaloDias) + (lapsos * 10.0);
-        return Math.min(100.0, Math.max(0.0, prob));
-    }
-
-    private String gerarMotivo(Revisao revisao, double taxaAcerto,
-                               double tempoMedioConteudo, double tempoMedioUsuario,
-                               long diasDesdeUltimaRevisao) {
+    private String gerarMotivo(Revisao revisao, long diasAteProxima, Double taxaAcerto,
+                               Double tempoMedioConteudo, Double tempoMedioUsuario,
+                               Long diasDesdeUltimaRevisao) {
         List<String> motivos = new ArrayList<>();
+        int intervalo = revisao.getIntervaloDias() != null && revisao.getIntervaloDias() > 0
+                ? revisao.getIntervaloDias() : 1;
+        int lapsos = revisao.getLapsos() != null ? revisao.getLapsos() : 0;
 
-        if (revisao.getProximaRevisao() != null && !revisao.getProximaRevisao().isAfter(LocalDate.now())) {
+        if (FormulasAprendizagem.isVencida(diasAteProxima)) {
             motivos.add("Conteúdo vencido para revisão");
         }
-
-        if (taxaAcerto < 70.0 && taxaAcerto > 0) {
+        if (-diasAteProxima >= intervalo) {
+            motivos.add(String.format("Atrasada há %d dia(s), mais que o intervalo de %d dia(s)", -diasAteProxima, intervalo));
+        }
+        if (taxaAcerto != null && taxaAcerto < FormulasAprendizagem.LIMIAR_ACERTO_BAIXO) {
             motivos.add(String.format("Taxa de acerto abaixo de 70%% (%.0f%%)", taxaAcerto));
         }
-
-        if (revisao.getLapsos() >= 2) {
-            motivos.add(String.format("Você errou este conteúdo %d vezes", revisao.getLapsos()));
+        if (FormulasAprendizagem.isCritico(lapsos)) {
+            motivos.add(String.format("Você errou este conteúdo %d vezes", lapsos));
         }
-
-        if (tempoMedioConteudo > tempoMedioUsuario && tempoMedioConteudo > 0) {
+        if (tempoMedioConteudo != null && tempoMedioUsuario != null && tempoMedioConteudo > tempoMedioUsuario) {
             motivos.add("Tempo médio de resposta acima da sua média");
         }
-
-        if (diasDesdeUltimaRevisao > 7) {
-            motivos.add(String.format("Está há %d dias sem revisão", diasDesdeUltimaRevisao));
-        }
-
         if (motivos.isEmpty()) {
-            motivos.add("Revisão de manutenção programada");
+            motivos.add(diasDesdeUltimaRevisao == null
+                    ? "Conteúdo ainda não revisado"
+                    : "Revisão de manutenção programada");
         }
-
         return String.join(". ", motivos) + ".";
     }
 
