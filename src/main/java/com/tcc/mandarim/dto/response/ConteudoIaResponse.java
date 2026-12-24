@@ -21,6 +21,9 @@ public class ConteudoIaResponse {
     private String status;
     private Long tempoProcessamentoMs;
     private String dataCriacao;
+    /** Relatório dos critérios automáticos C1–C8 / L1 (ValidadorConteudoIa). */
+    private Object validacao;
+    private String motivoRejeicao;
 
     @Data
     @Builder

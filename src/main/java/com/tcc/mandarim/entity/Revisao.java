@@ -59,4 +59,29 @@ public class Revisao {
     @Column(name = "atualizado_em")
     @Builder.Default
     private LocalDateTime atualizadoEm = LocalDateTime.now();
+
+    // ─── Snapshot da priorização inicial (T0) — validação empírica ──────────
+    // Congelam o preditor no momento da criação da revisão (primeiro estudo).
+
+    @Column(name = "score_inicial")
+    private Integer scoreInicial;
+
+    @Column(name = "faixa_inicial", length = 10)
+    private String faixaInicial;
+
+    @Column(name = "prob_esquecimento_inicial", precision = 5, scale = 2)
+    private BigDecimal probEsquecimentoInicial;
+
+    @Column(name = "data_snapshot")
+    private LocalDateTime dataSnapshot;
+
+    // ─── Estado de memória do FSRS-4.5 (V7) ─────────────────────────────────
+
+    /** Estabilidade S, em dias: intervalo após o qual a recuperabilidade cai a 90%. */
+    @Column(name = "estabilidade")
+    private Double estabilidade;
+
+    /** Dificuldade D do FSRS, em [1, 10]. */
+    @Column(name = "dificuldade_memoria")
+    private Double dificuldadeMemoria;
 }

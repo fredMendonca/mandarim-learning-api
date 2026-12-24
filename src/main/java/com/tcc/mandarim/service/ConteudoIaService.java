@@ -2,7 +2,12 @@ package com.tcc.mandarim.service;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.tcc.mandarim.analytics.ValidadorConteudoIa;
+import com.tcc.mandarim.analytics.ValidadorConteudoIa.ResultadoLote;
+import com.tcc.mandarim.exception.BusinessException;
 import com.tcc.mandarim.dto.request.GerarConteudoIaRequest;
 import com.tcc.mandarim.dto.request.GerarExemplosRequest;
 import com.tcc.mandarim.dto.request.GerarPlanoEstudoRequest;
@@ -64,6 +69,13 @@ public class ConteudoIaService {
         String parametrosJson = serializarJson(request);
         String conteudosJson = serializarJson(resultado.conteudos());
 
+        // Critérios objetivos automáticos (C1–C8 por item, L1 por lote)
+        ResultadoLote validacao = ValidadorConteudoIa.validarLote(
+                resultado.conteudos(), request.getQuantidade(), request.getTipo(), palavrasExistentes);
+        log.info("[IA] Validação automática: {}/{} itens conformes ({}%), quantidade conforme={}",
+                validacao.itensValidos(), validacao.quantidadeGerada(),
+                Math.round(validacao.taxaConformidade()), validacao.quantidadeConforme());
+
         // Persiste
         UUID usuarioId = request.getUsuarioId() != null && !request.getUsuarioId().isBlank()
                 ? UUID.fromString(request.getUsuarioId()) : null;
@@ -73,6 +85,7 @@ public class ConteudoIaService {
                 .prompt(resultado.prompt())
                 .parametrosJson(parametrosJson)
                 .conteudosGeradosJson(conteudosJson)
+                .observacao(serializarObservacao(validacao, null))
                 .status(StatusIA.PENDENTE)
                 .tempoProcessamentoMs(tempoMs)
                 .build();
@@ -99,20 +112,46 @@ public class ConteudoIaService {
         ConteudoIa entity = conteudoIaRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Conteúdo IA", id));
 
-        entity.setStatus(StatusIA.APROVADO);
-        entity = conteudoIaRepository.save(entity);
+        // Impede dupla aprovação (geraria conteúdos/exercícios duplicados)
+        if (entity.getStatus() != StatusIA.PENDENTE) {
+            throw new BusinessException("Somente lotes PENDENTES podem ser aprovados (status atual: "
+                    + entity.getStatus() + ").");
+        }
 
-        // Cria conteúdos e exercícios a partir dos dados gerados
         List<ConteudoGeradoIA> conteudos = desserializarConteudos(entity.getConteudosGeradosJson());
         ParametrosIA parametros = desserializarParametros(entity.getParametrosJson());
 
-        for (ConteudoGeradoIA item : conteudos) {
-            log.info("[IA] Aprovando item: hanzi='{}', pinyin='{}', traducao='{}'",
-                    item.getHanzi(), item.getPinyin(), item.getTraducao());
-            criarConteudosEExercicios(item, parametros);
+        // Revalida no momento da aprovação: a base pode ter mudado desde a geração (critério C5)
+        List<String> existentes = conteudoRepository.findAll().stream()
+                .map(Conteudo::getHanzi).filter(Objects::nonNull).collect(Collectors.toList());
+        ResultadoLote validacao = ValidadorConteudoIa.validarLote(conteudos,
+                parametros != null ? parametros.getQuantidade() : null,
+                parametros != null ? parametros.getTipo() : null, existentes);
+
+        if (validacao.itensValidos() == 0) {
+            entity.setObservacao(serializarObservacao(validacao, null));
+            conteudoIaRepository.save(entity);
+            throw new BusinessException("Nenhum item do lote atende aos critérios automáticos (C1–C5). "
+                    + "Rejeite o lote ou gere novamente.");
         }
 
-        log.info("[IA] Conteúdo id={} aprovado. {} itens salvos com exercícios.", id, conteudos.size());
+        int salvos = 0;
+        for (ValidadorConteudoIa.ResultadoItem r : validacao.itens()) {
+            ConteudoGeradoIA item = conteudos.get(r.indice());
+            if (!r.aprovadoAutomaticamente()) {
+                log.warn("[IA] Item {} ('{}') descartado na aprovação: não atende aos critérios automáticos.",
+                        r.indice(), item.getHanzi());
+                continue;
+            }
+            criarConteudosEExercicios(item, parametros);
+            salvos++;
+        }
+
+        entity.setStatus(StatusIA.APROVADO);
+        entity.setObservacao(serializarObservacao(validacao, null));
+        entity = conteudoIaRepository.save(entity);
+
+        log.info("[IA] Conteúdo id={} aprovado. {}/{} itens salvos com exercícios.", id, salvos, conteudos.size());
         return toResponse(entity);
     }
 
@@ -120,9 +159,20 @@ public class ConteudoIaService {
 
     @Transactional
     public void rejeitar(Long id) {
+        rejeitar(id, null);
+    }
+
+    /** Rejeita o lote registrando o motivo informado pelo revisor (critério humano H1–H3). */
+    @Transactional
+    public void rejeitar(Long id, String motivo) {
         ConteudoIa entity = conteudoIaRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Conteúdo IA", id));
+        if (entity.getStatus() == StatusIA.APROVADO) {
+            throw new BusinessException("Lote já aprovado não pode ser rejeitado.");
+        }
 
+        Object validacaoAnterior = lerObservacao(entity.getObservacao()).get("validacao");
+        entity.setObservacao(serializarObservacao(validacaoAnterior, motivo));
         entity.setStatus(StatusIA.REJEITADO);
         conteudoIaRepository.save(entity);
         log.info("[IA] Conteúdo id={} rejeitado.", id);
@@ -376,6 +426,8 @@ public class ConteudoIaService {
                 .conteudosGerados(conteudos)
                 .conteudoGerado(conteudos.isEmpty() ? null : conteudos.get(0))
                 .status(entity.getStatus().name())
+                .validacao(lerObservacao(entity.getObservacao()).get("validacao"))
+                .motivoRejeicao(lerObservacao(entity.getObservacao()).path("motivoRejeicao").asText(null))
                 .tempoProcessamentoMs(entity.getTempoProcessamentoMs())
                 .dataCriacao(entity.getCriadoEm() != null
                         ? entity.getCriadoEm().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME) : null)
@@ -400,6 +452,24 @@ public class ConteudoIaService {
         } catch (JsonProcessingException e) {
             log.error("[IA] Erro ao desserializar conteúdos: {}", e.getMessage());
             return new ArrayList<>();
+        }
+    }
+
+    /** observacao = {"validacao": {...}, "motivoRejeicao": "..."} */
+    private String serializarObservacao(Object validacao, String motivoRejeicao) {
+        ObjectNode node = objectMapper.createObjectNode();
+        if (validacao != null) node.set("validacao", objectMapper.valueToTree(validacao));
+        if (motivoRejeicao != null && !motivoRejeicao.isBlank()) node.put("motivoRejeicao", motivoRejeicao.trim());
+        return serializarJson(node);
+    }
+
+    private JsonNode lerObservacao(String json) {
+        if (json == null || json.isBlank()) return objectMapper.createObjectNode();
+        try {
+            JsonNode n = objectMapper.readTree(json);
+            return n != null && n.isObject() ? n : objectMapper.createObjectNode();
+        } catch (JsonProcessingException e) {
+            return objectMapper.createObjectNode();   // observação antiga em texto livre
         }
     }
 

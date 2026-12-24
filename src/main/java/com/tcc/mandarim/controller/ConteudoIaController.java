@@ -12,6 +12,7 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -25,6 +26,7 @@ public class ConteudoIaController {
     private final ConteudoIaService service;
 
     @PostMapping("/conteudos")
+    @PreAuthorize("hasRole('ADMIN')")
     @Operation(summary = "Gerar conteúdo estruturado via IA",
             description = "Recebe parâmetros de geração, chama o LLM e retorna conteúdos pendentes de aprovação")
     public ResponseEntity<ConteudoIaResponse> gerarConteudo(
@@ -33,26 +35,31 @@ public class ConteudoIaController {
     }
 
     @GetMapping("/conteudos/pendentes")
+    @PreAuthorize("hasRole('ADMIN')")
     @Operation(summary = "Listar conteúdos IA pendentes de aprovação")
     public ResponseEntity<List<ConteudoIaResponse>> buscarPendentes() {
         return ResponseEntity.ok(service.buscarPendentes());
     }
 
     @PutMapping("/conteudos/{id}/aprovar")
+    @PreAuthorize("hasRole('ADMIN')")
     @Operation(summary = "Aprovar conteúdo gerado",
-            description = "Salva os itens na tabela de conteúdos e gera exercícios automaticamente")
+            description = "Revalida os critérios automáticos, salva apenas os itens conformes e gera exercícios")
     public ResponseEntity<ConteudoIaResponse> aprovar(@PathVariable Long id) {
         return ResponseEntity.ok(service.aprovar(id));
     }
 
     @DeleteMapping("/conteudos/{id}")
-    @Operation(summary = "Rejeitar/excluir conteúdo gerado")
-    public ResponseEntity<Void> rejeitar(@PathVariable Long id) {
-        service.rejeitar(id);
+    @PreAuthorize("hasRole('ADMIN')")
+    @Operation(summary = "Rejeitar conteúdo gerado (registra o motivo, não exclui o registro)")
+    public ResponseEntity<Void> rejeitar(@PathVariable Long id,
+                                         @RequestParam(value = "motivo", required = false) String motivo) {
+        service.rejeitar(id, motivo);
         return ResponseEntity.noContent().build();
     }
 
     @PostMapping("/conteudos/exemplos")
+    @PreAuthorize("hasRole('ADMIN')")
     @Operation(summary = "Gerar exemplos adicionais para um conteúdo existente")
     public ResponseEntity<ConteudoIaResponse> gerarExemplos(
             @Valid @RequestBody GerarExemplosRequest request) {

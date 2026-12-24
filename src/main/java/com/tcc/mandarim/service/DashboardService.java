@@ -1,5 +1,7 @@
 package com.tcc.mandarim.service;
 
+import com.tcc.mandarim.analytics.FormulasAprendizagem;
+import com.tcc.mandarim.analytics.RevisaoEspacada;
 import com.tcc.mandarim.entity.Conteudo;
 import com.tcc.mandarim.entity.ConteudoIa;
 import com.tcc.mandarim.entity.Resposta;
@@ -67,7 +69,7 @@ public class DashboardService {
                 : 0.0;
 
         long revisoesComRepeticoesAltas = todasRevisoes.stream()
-                .filter(r -> r.getRepeticoes() >= 3 && r.getLapsos() <= 1)
+                .filter(RevisaoEspacada::isDominado)
                 .count();
         long totalRevisoes = todasRevisoes.size();
         double mediaRetencao = totalRevisoes > 0
@@ -83,11 +85,11 @@ public class DashboardService {
 
         long conteudosDominados = revisoesComRepeticoesAltas;
         long conteudosCriticos = todasRevisoes.stream()
-                .filter(r -> r.getLapsos() >= 2)
+                .filter(RevisaoEspacada::isCritico)
                 .count();
 
         double probabilidadeMediaEsquecimento = todasRevisoes.stream()
-                .mapToDouble(this::calcularProbabilidadeEsquecimento)
+                .mapToDouble(r -> RevisaoEspacada.risco(r, LocalDate.now()))
                 .average()
                 .orElse(0.0);
         probabilidadeMediaEsquecimento = Math.round(probabilidadeMediaEsquecimento * 10.0) / 10.0;
@@ -194,10 +196,12 @@ public class DashboardService {
         // === Revisões por Prioridade ===
         long alta = 0, media = 0, baixa = 0;
         for (Revisao revisao : todasRevisoes) {
-            int score = calcularScorePrioridadeSimples(revisao, todasRespostas);
-            if (score >= 70) alta++;
-            else if (score >= 40) media++;
-            else baixa++;
+            int score = scoreCompleto(revisao, todasRespostas, LocalDate.now());
+            switch (FormulasAprendizagem.classificar(score)) {
+                case ALTA -> alta++;
+                case MEDIA -> media++;
+                default -> baixa++;
+            }
         }
         Map<String, Long> revisoesPorPrioridade = new LinkedHashMap<>();
         revisoesPorPrioridade.put("ALTA", alta);
@@ -315,6 +319,7 @@ public class DashboardService {
 
         // === Ranking Alunos (top 10 por taxa de acerto) ===
         List<Map<String, Object>> rankingAlunos = todosUsuarios.stream()
+                .filter(u -> u.getRole() == null || u.getRole() != com.tcc.mandarim.entity.enums.Role.ADMIN)
                 .map(u -> {
                     List<Resposta> respostasUsuario = todasRespostas.stream()
                             .filter(r -> r.getUsuarioId() != null && r.getUsuarioId().equals(u.getId()))
@@ -340,6 +345,7 @@ public class DashboardService {
         // === Alunos Baixa Atividade (sem respostas nos últimos 7 dias) ===
         LocalDate seteDiasAtras = hoje.minusDays(7);
         List<Map<String, Object>> alunosBaixaAtividade = todosUsuarios.stream()
+                .filter(u -> u.getRole() == null || u.getRole() != com.tcc.mandarim.entity.enums.Role.ADMIN)
                 .filter(u -> todasRespostas.stream()
                         .noneMatch(r -> r.getUsuarioId() != null
                                 && r.getUsuarioId().equals(u.getId())
@@ -385,7 +391,7 @@ public class DashboardService {
             int hskMenorRetencao = revisoesPorHsk.entrySet().stream()
                     .min(Comparator.comparingDouble(e -> {
                         long dominados = e.getValue().stream()
-                                .filter(r -> r.getRepeticoes() >= 3 && r.getLapsos() <= 1)
+                                .filter(RevisaoEspacada::isDominado)
                                 .count();
                         return e.getValue().isEmpty() ? 0.0 : (dominados * 100.0 / e.getValue().size());
                     }))
@@ -444,7 +450,7 @@ public class DashboardService {
                 : 0.0;
 
         long conteudosDominados = revisoesUsuario.stream()
-                .filter(r -> r.getRepeticoes() >= 3 && r.getLapsos() <= 1)
+                .filter(RevisaoEspacada::isDominado)
                 .count();
         long totalRevisoes = revisoesUsuario.size();
         double retencao = totalRevisoes > 0
@@ -466,7 +472,7 @@ public class DashboardService {
                 .count();
 
         double probabilidadeMediaEsquecimento = revisoesUsuario.stream()
-                .mapToDouble(this::calcularProbabilidadeEsquecimento)
+                .mapToDouble(r -> RevisaoEspacada.risco(r, LocalDate.now()))
                 .average()
                 .orElse(0.0);
         probabilidadeMediaEsquecimento = Math.round(probabilidadeMediaEsquecimento * 10.0) / 10.0;
@@ -614,13 +620,13 @@ public class DashboardService {
                                     && resp.getExercicio().getConteudo().getId().equals(c.getId()))
                             .count();
                     double taxaAcertoConteudo = totalResp > 0 ? (acertosResp * 100.0 / totalResp) : 100.0;
-                    int score = calcularScorePrioridade(r, taxaAcertoConteudo);
-                    double probEsquecimento = calcularProbabilidadeEsquecimento(r);
+                    int score = scoreCompleto(r, respostasUsuario, hoje);
+                    double probEsquecimento = RevisaoEspacada.risco(r, hoje);
                     long diasSemRevisao = r.getUltimaRevisao() != null
                             ? ChronoUnit.DAYS.between(r.getUltimaRevisao().toLocalDate(), hoje)
                             : 30;
                     String motivo = gerarMotivo(r, taxaAcertoConteudo, diasSemRevisao);
-                    String prioridade = score >= 70 ? "ALTA" : (score >= 40 ? "MEDIA" : "BAIXA");
+                    String prioridade = FormulasAprendizagem.classificar(score).name();
 
                     Map<String, Object> entry = new LinkedHashMap<>();
                     entry.put("conteudoId", c.getId());
@@ -653,14 +659,14 @@ public class DashboardService {
 
         // === Meu Nível ===
         long conteudosCriticos = revisoesUsuario.stream()
-                .filter(r -> r.getLapsos() >= 2)
+                .filter(RevisaoEspacada::isCritico)
                 .count();
 
         List<Map<String, Object>> evolucaoSemanal = new ArrayList<>();
         for (int i = 7; i >= 0; i--) {
             LocalDate inicioSemana = hoje.minusWeeks(i).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
             long dominadosNaSemana = revisoesUsuario.stream()
-                    .filter(r -> r.getRepeticoes() >= 3 && r.getLapsos() <= 1)
+                    .filter(RevisaoEspacada::isDominado)
                     .filter(r -> r.getUltimaRevisao() != null
                             && !r.getUltimaRevisao().toLocalDate().isBefore(inicioSemana)
                             && !r.getUltimaRevisao().toLocalDate().isAfter(inicioSemana.plusDays(6)))
@@ -775,70 +781,30 @@ public class DashboardService {
         return evolucao;
     }
 
-    private double calcularProbabilidadeEsquecimento(Revisao revisao) {
-        LocalDate hoje = LocalDate.now();
-        long diasDesdeUltimaRevisao = revisao.getUltimaRevisao() != null
-                ? ChronoUnit.DAYS.between(revisao.getUltimaRevisao().toLocalDate(), LocalDate.now())
-                : 30;
-        double intervaloDias = revisao.getIntervaloDias() > 0 ? revisao.getIntervaloDias() : 1;
-        double probabilidade = (diasDesdeUltimaRevisao / intervaloDias) * 50 + revisao.getLapsos() * 10;
-        return Math.min(100, probabilidade);
+    /**
+     * Score de prioridade completo (mesma fórmula de RevisaoInteligenteService),
+     * calculado a partir das respostas do próprio usuário dono da revisão.
+     */
+    private int scoreCompleto(Revisao revisao, List<Resposta> respostas, LocalDate hoje) {
+        List<Resposta> doUsuario = respostas.stream()
+                .filter(x -> revisao.getUsuarioId() == null || revisao.getUsuarioId().equals(x.getUsuarioId()))
+                .collect(Collectors.toList());
+        Long conteudoId = revisao.getConteudoId();
+        List<Resposta> doConteudo = doUsuario.stream()
+                .filter(x -> x.getExercicio() != null && x.getExercicio().getConteudo() != null
+                        && x.getExercicio().getConteudo().getId().equals(conteudoId))
+                .collect(Collectors.toList());
+        long acertos = doConteudo.stream().filter(x -> Boolean.TRUE.equals(x.getCorreta())).count();
+        Double taxa = doConteudo.isEmpty() ? null : FormulasAprendizagem.taxaAcerto(acertos, doConteudo.size());
+        return RevisaoEspacada.score(revisao, hoje, taxa, mediaTempo(doConteudo), mediaTempo(doUsuario));
     }
 
-    private int calcularScorePrioridade(Revisao revisao, double taxaAcertoConteudo) {
-        LocalDate hoje = LocalDate.now();
-        int score = 0;
-
-        // +40 se está vencida
-        if (revisao.getProximaRevisao() != null && !revisao.getProximaRevisao().isAfter(hoje)) {
-            score += 40;
-        }
-
-        // +25 se taxa de acerto < 70%
-        if (taxaAcertoConteudo < 70) {
-            score += 25;
-        }
-
-        // +20 se lapsos >= 2
-        if (revisao.getLapsos() >= 2) {
-            score += 20;
-        }
-
-        return score;
-    }
-
-    private int calcularScorePrioridadeSimples(Revisao revisao, List<Resposta> todasRespostas) {
-        LocalDate hoje = LocalDate.now();
-        int score = 0;
-
-        if (revisao.getProximaRevisao() != null && !revisao.getProximaRevisao().isAfter(hoje)) {
-            score += 40;
-        }
-
-        if (revisao.getConteudo() != null) {
-            Long conteudoId = revisao.getConteudo().getId();
-            long totalResp = todasRespostas.stream()
-                    .filter(r -> r.getExercicio() != null
-                            && r.getExercicio().getConteudo() != null
-                            && r.getExercicio().getConteudo().getId().equals(conteudoId))
-                    .count();
-            long acertosResp = todasRespostas.stream()
-                    .filter(r -> Boolean.TRUE.equals(r.getCorreta())
-                            && r.getExercicio() != null
-                            && r.getExercicio().getConteudo() != null
-                            && r.getExercicio().getConteudo().getId().equals(conteudoId))
-                    .count();
-            double taxaAcerto = totalResp > 0 ? (acertosResp * 100.0 / totalResp) : 100.0;
-            if (taxaAcerto < 70) {
-                score += 25;
-            }
-        }
-
-        if (revisao.getLapsos() >= 2) {
-            score += 20;
-        }
-
-        return score;
+    private static Double mediaTempo(List<Resposta> respostas) {
+        OptionalDouble m = respostas.stream()
+                .filter(x -> x.getTempoRespostaSegundos() != null)
+                .mapToInt(Resposta::getTempoRespostaSegundos)
+                .average();
+        return m.isPresent() ? m.getAsDouble() : null;
     }
 
     private String gerarMotivo(Revisao revisao, double taxaAcerto, long diasSemRevisao) {

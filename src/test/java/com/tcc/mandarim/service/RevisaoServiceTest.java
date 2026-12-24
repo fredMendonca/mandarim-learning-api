@@ -135,7 +135,9 @@ class RevisaoServiceTest {
         when(repository.save(any(Revisao.class))).thenAnswer(invocation -> {
             Revisao saved = invocation.getArgument(0);
             assertThat(saved.getRepeticoes()).isEqualTo(0);
-            assertThat(saved.getIntervaloDias()).isEqualTo(1);
+            // FSRS: erro reduz a estabilidade (S = 10 ⇒ S'f ≈ 2,18) e encurta o intervalo
+            assertThat(saved.getIntervaloDias()).isLessThan(10);
+            assertThat(saved.getEstabilidade()).isLessThan(10.0);
             assertThat(saved.getLapsos()).isEqualTo(1);
             return saved;
         });

@@ -1,0 +1,23 @@
+acerto A PRE: valores=[65.0, 70.0, 65.0, 55.0, 75.0, 20.0] media=58.33 dp=19.92
+acerto C PRE: valores=[65.0, 80.0, 20.0, 65.0, 75.0, 25.0] media=55.00 dp=25.88
+acerto A POS: valores=[100.0, 100.0, 100.0, 95.0, 100.0, 95.0] media=98.33 dp=2.58
+acerto C POS: valores=[35.0, 40.0, 55.0, 50.0, 45.0, 100.0] media=54.17 dp=23.54
+acerto A RETENCAO: valores=[100.0, 95.0, 100.0, 95.0, 100.0, 100.0] media=98.33 dp=2.58
+acerto C RETENCAO: valores=[65.0, 80.0, 85.0, 85.0, 65.0, 65.0] media=74.17 dp=10.21
+ganho A pos: valores=[35.0, 30.0, 35.0, 40.0, 25.0, 75.0] media=40.00 dp=17.89
+ganho C pos: valores=[-30.0, -40.0, 35.0, -15.0, -30.0, 75.0] media=-0.83 dp=45.76
+ganho A ret: valores=[35.0, 25.0, 35.0, 40.0, 25.0, 80.0] media=40.00 dp=20.49
+ganho C ret: valores=[0.0, 0.0, 65.0, 20.0, -10.0, 40.0] media=19.17 dp=28.71
+PRINCIPAIS
+ganho pos: dif=[65.0, 70.0, 0.0, 55.0, 55.0, 0.0] media=40.83 dp=32.16 dz=1.270 p=8/64=0.1250 favor_A=4 favor_C=0 empates=2
+ganho ret: dif=[35.0, 25.0, -30.0, 20.0, 35.0, 40.0] media=20.83 dp=25.96 dz=0.802 p=8/64=0.1250 favor_A=5 favor_C=1 empates=0
+SECUNDARIOS
+acerto pos: dif=[65.0, 60.0, 45.0, 45.0, 55.0, -5.0] media=44.17 dp=25.38 dz=1.740 p=4/64=0.0625 favor_A=5 favor_C=1 empates=0
+acerto ret: dif=[35.0, 15.0, 15.0, 10.0, 35.0, 35.0] media=24.17 dp=12.01 dz=2.013 p=2/64=0.0312 favor_A=6 favor_C=0 empates=0
+pre lista X: 75/120 = 62.5%
+pre lista Y: 61/120 = 50.8%
+transicoes (cond, pre, pos, ret): [(('A', False, False, False), 1), (('A', False, False, True), 1), (('A', False, True, False), 1), (('A', False, True, True), 47), (('A', True, True, True), 70), (('C', False, False, False), 11), (('C', False, False, True), 16), (('C', False, True, False), 7), (('C', False, True, True), 20), (('C', True, False, False), 7), (('C', True, False, True), 21), (('C', True, True, False), 6), (('C', True, True, True), 32)]
+exposicoes: [('P01', 'ADAPTATIVA', 45), ('P01', 'CONTROLE', 60), ('P02', 'ADAPTATIVA', 46), ('P02', 'CONTROLE', 60), ('P03', 'ADAPTATIVA', 44), ('P03', 'CONTROLE', 60), ('P04', 'ADAPTATIVA', 46), ('P04', 'CONTROLE', 60), ('P05', 'ADAPTATIVA', 46), ('P05', 'CONTROLE', 60), ('P06', 'ADAPTATIVA', 55), ('P06', 'CONTROLE', 60)]
+vazias POS (todas condicoes): [('P01', 10), ('P02', 7), ('P03', 6), ('P04', 7), ('P05', 9)]
+vazias por cond/fase: [('A', 'POS', 1), ('A', 'PRE', 36), ('A', 'RETENCAO', 1), ('C', 'POS', 38), ('C', 'PRE', 41), ('C', 'RETENCAO', 16)]
+sequencias: {'P01': 'X', 'P02': 'Y', 'P05': 'X', 'P04': 'Y', 'P03': 'X', 'P06': 'Y'}
